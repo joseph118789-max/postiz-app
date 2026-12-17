@@ -30,9 +30,8 @@ const AuthenticationComponent = () => {
       showId: true,
     },
     GENERIC: {
-      label: t('auth_method_generic', 'Single sign-on'),
-      showEmail: false,
-      showId: true,
+      label: t('auth_method_generic', 'Keycloak SSO'),
+      showEmail: true,
     },
   };
 

@@ -36,14 +36,11 @@ export class AuthService {
   }
 
   async canRegister(provider: string) {
-    if (
-      process.env.DISABLE_REGISTRATION !== 'true' ||
-      provider === Provider.GENERIC
-    ) {
-      return true;
+    if (provider !== Provider.GENERIC) {
+      return false;
     }
 
-    return (await this._organizationService.getCount()) === 0;
+    return true;
   }
 
   async routeAuth(
@@ -54,86 +51,8 @@ export class AuthService {
     addToOrg?: boolean | { orgId: string; role: 'USER' | 'ADMIN'; id: string },
     pixel?: ReturnType<TrackService['identify']>
   ) {
-    if (provider === Provider.LOCAL) {
-      if (process.env.DISALLOW_PLUS && body.email.includes('+')) {
-        throw new Error('Email with plus sign is not allowed');
-      }
-      if (body instanceof CreateOrgUserDto) {
-        body.email = body.email.toLowerCase();
-        if (
-          process.env.DISALLOW_DISPOSABLE_EMAILS === 'true' &&
-          this.isDisposableEmail(body.email)
-        ) {
-          throw new Error('This email domain is not allowed');
-        }
-      }
-      const user = await this._userService.getUserByEmail(body.email);
-      if (body instanceof CreateOrgUserDto) {
-        if (user) {
-          throw new Error('Email already exists');
-        }
-
-        if (!(await this.canRegister(provider))) {
-          throw new Error('Registration is disabled');
-        }
-
-        const create = await this._organizationService.createOrgAndUser(
-          body,
-          ip,
-          userAgent
-        );
-
-        this._attributionService
-          .lead(create.users[0].user, body.attribution)
-          .catch((err) => {});
-
-        this.trackRegistration(create.users[0].user, ip, userAgent, pixel);
-
-        const addedOrg =
-          addToOrg && typeof addToOrg !== 'boolean'
-            ? await this._organizationService.addUserToOrg(
-                create.users[0].user.id,
-                addToOrg.id,
-                addToOrg.orgId,
-                addToOrg.role
-              )
-            : false;
-
-        const obj = { addedOrg, jwt: await this.jwt(create.users[0].user) };
-        await this._emailService.sendEmailSync(
-          body.email,
-          'Activate your account',
-          `Click <a href="${process.env.FRONTEND_URL}/auth/activate/${obj.jwt}">here</a> to activate your account`
-        );
-        return obj;
-      }
-
-      if (!user || !AuthChecker.comparePassword(body.password, user.password)) {
-        throw new Error('Invalid user name or password');
-      }
-
-      // Existing user logging in with a valid team invite: join the inviting
-      // org. Done BEFORE the activation gate on purpose, so a not-yet-activated
-      // user still gets the membership recorded -- the same model as a brand-new
-      // signup via invite, which is also added to the org while still
-      // unactivated. Activation remains required to actually use it: the throw
-      // below (and the auth middleware) keep an unactivated user out until they
-      // verify their email.
-      const addedOrg =
-        addToOrg && typeof addToOrg !== 'boolean'
-          ? await this._organizationService.addUserToOrg(
-              user.id,
-              addToOrg.id,
-              addToOrg.orgId,
-              addToOrg.role
-            )
-          : false;
-
-      if (!user.activated) {
-        throw new Error('User is not activated');
-      }
-
-      return { addedOrg, jwt: await this.jwt(user) };
+    if (provider !== Provider.GENERIC) {
+      throw new Error('Local and social logins are disabled; please use Keycloak SSO');
     }
 
     const user = await this.loginOrRegisterProvider(
@@ -497,8 +416,20 @@ export class AuthService {
   }
 
   oauthLink(provider: string, query?: any) {
-    const providerInstance = this._providerManager.getProvider(provider);
+    if (provider.toUpperCase() !== Provider.GENERIC) {
+      throw new Error('Only Keycloak SSO authentication is enabled');
+    }
+    const providerInstance = this._providerManager.getProvider(Provider.GENERIC);
     return providerInstance.generateLink(query);
+  }
+
+  keycloakLogoutUrl(postLogoutRedirectUri?: string): string | null {
+    const providerInstance = this._providerManager.getProvider(
+      Provider.GENERIC
+    ) as any;
+    return typeof providerInstance?.getLogoutUrl === 'function'
+      ? providerInstance.getLogoutUrl(postLogoutRedirectUri)
+      : null;
   }
 
   async checkExists(
@@ -507,11 +438,14 @@ export class AuthService {
     redirectUri?: string,
     state?: string,
     stateCookie?: string,
-    addToOrg?: boolean | { orgId: string; role: 'USER' | 'ADMIN'; id: string }
+    addToOrg?: boolean | { orgId: string; role: 'USER' | 'ADMIN'; id: string },
+    ip = '',
+    userAgent = ''
   ) {
-    // the mobile app keeps no cookies and passes the backend's mobile callback
-    // as redirect_uri, the web flow never passes one, so the state nonce is
-    // enforced for everything but that callback
+    if (provider.toUpperCase() !== Provider.GENERIC) {
+      throw new Error('Only Keycloak SSO authentication is enabled');
+    }
+
     if (
       !process.env.NOT_SECURED &&
       !redirectUri?.endsWith('/auth/oauth-mobile-callback') &&
@@ -520,33 +454,53 @@ export class AuthService {
       throw new Error('Invalid state');
     }
 
-    const providerInstance = this._providerManager.getProvider(provider);
+    const providerInstance = this._providerManager.getProvider(Provider.GENERIC);
     const token = await providerInstance.getToken(code, redirectUri);
     const user = await providerInstance.getUser(token);
     if (!user) {
       throw new Error('Invalid user');
     }
-    const checkExists = await this._userService.getUserByProvider(
+
+    let dbUser = await this._userService.getUserByProvider(
       user.id,
-      provider as Provider
+      Provider.GENERIC
     );
-    if (checkExists) {
-      // Existing user signing in via OAuth while holding a valid team invite.
-      // This path bypasses routeAuth, so join the inviting org here too (OAuth
-      // accounts are always activated, so there is no activation gate to clear).
-      const addedOrg =
-        addToOrg && typeof addToOrg !== 'boolean'
-          ? await this._organizationService.addUserToOrg(
-              checkExists.id,
-              addToOrg.id,
-              addToOrg.orgId,
-              addToOrg.role
-            )
-          : false;
-      return { jwt: await this.jwt(checkExists), addedOrg };
+
+    if (!dbUser) {
+      const defaultCompany =
+        process.env.KEYCLOAK_DEFAULT_ORG || 'SEEKN SOLUTIONS';
+      const created = await this._organizationService.createOrgAndUser(
+        {
+          company: defaultCompany,
+          email: user.email,
+          password: '',
+          provider: Provider.GENERIC,
+          providerId: user.id,
+          datafast_visitor_id: '',
+        },
+        ip,
+        userAgent
+      );
+      dbUser = created.users[0].user;
+      try {
+        if (providerInstance?.postRegistration) {
+          await providerInstance.postRegistration(token, created.id);
+        }
+      } catch {
+        // Don't fail login if postRegistration fails
+      }
     }
 
-    return { token: await this.storeProviderToken(provider, token) };
+    const addedOrg =
+      addToOrg && typeof addToOrg !== 'boolean'
+        ? await this._organizationService.addUserToOrg(
+            dbUser.id,
+            addToOrg.id,
+            addToOrg.orgId,
+            addToOrg.role
+          )
+        : false;
+    return { jwt: await this.jwt(dbUser), addedOrg };
   }
 
   private async jwt(user: User) {

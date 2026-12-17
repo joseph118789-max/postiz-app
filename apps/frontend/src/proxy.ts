@@ -100,17 +100,10 @@ export async function proxy(request: NextRequest) {
   const org = nextUrl.searchParams.get('org');
   const url = new URL(nextUrl).search;
   if (!nextUrl.pathname.startsWith('/auth') && !authCookie) {
-    const providers = ['google', 'settings'];
-    const findIndex = providers.find((p) => nextUrl.href.indexOf(p) > -1);
-    const additional = !findIndex
+    const isCallback = nextUrl.pathname.startsWith('/settings') && nextUrl.searchParams.has('code');
+    const additional = !isCallback
       ? ''
-      : (url.indexOf('?') > -1 ? '&' : '?') +
-        `provider=${(findIndex === 'settings'
-          ? process.env.POSTIZ_GENERIC_OAUTH
-            ? 'generic'
-            : 'github'
-          : findIndex
-        ).toUpperCase()}`;
+      : (url.indexOf('?') > -1 ? '&' : '?') + 'provider=GENERIC';
     return NextResponse.redirect(
       new URL(`/auth${url}${additional}`, nextUrl.href)
     );

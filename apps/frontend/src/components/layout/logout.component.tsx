@@ -23,12 +23,31 @@ export const LogoutComponent: FC<{ isIcon?: boolean }> = ({ isIcon }) => {
     ) {
       if (!isSecured) {
         setCookie('auth', '', -10);
+        setCookie('showorg', '', -10);
+        setCookie('impersonate', '', -10);
       } else {
         await fetch('/user/logout', {
           method: 'POST',
         });
       }
-      window.location.href = '/';
+      try {
+        const redirectUri = encodeURIComponent(
+          `${window.location.origin}/auth/login`
+        );
+        const res = await fetch(
+          `/auth/keycloak/logout-url?redirect_uri=${redirectUri}`
+        );
+        if (res.ok) {
+          const data = await res.json();
+          if (data?.url) {
+            window.location.href = data.url;
+            return;
+          }
+        }
+      } catch {
+        // fallback to local login screen
+      }
+      window.location.href = '/auth/login';
     }
   }, []);
   return (
